@@ -249,9 +249,8 @@ mod tests {
 
         // With a nonce: fifth line, 60 s skew, 16 bytes.
         let nonce = URL_SAFE_NO_PAD.encode([5u8; NONCE_LEN]);
-        let signed = key.sign(
-            signing_string("POST", "/v1/push", date, &digest, Some(&nonce)).as_bytes(),
-        );
+        let signed =
+            key.sign(signing_string("POST", "/v1/push", date, &digest, Some(&nonce)).as_bytes());
         let with = |nonce: &str, sig: &[u8], now| {
             verify(
                 public,

@@ -47,14 +47,16 @@ async fn serve() -> Result<(), String> {
         config.apns_endpoint.clone(),
     );
     apns.check_key()?;
-    let relay = Arc::new(Relay::new(
-        store,
-        sealer,
-        apns,
-        config.topics.clone(),
-        config.trust_forwarded,
-    )
-    .with_require_nonce(config.require_nonce));
+    let relay = Arc::new(
+        Relay::new(
+            store,
+            sealer,
+            apns,
+            config.topics.clone(),
+            config.trust_forwarded,
+        )
+        .with_require_nonce(config.require_nonce),
+    );
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .map_err(|e| format!("{}: {e}", config.listen))?;

@@ -53,8 +53,6 @@ pub struct Device {
     pub installation: String,
 }
 
-
-
 /// Seals and opens relay tokens.
 pub struct Sealer {
     cipher: XChaCha20Poly1305,
@@ -269,7 +267,10 @@ mod tests {
         other.token[0] ^= 1;
         assert_ne!(a.device_key(&device()), a.device_key(&other));
         let plain = ring::digest::digest(&ring::digest::SHA256, &device().token);
-        assert_ne!(&a.device_key(&device())[..], &plain.as_ref()[..DEVICE_KEY_LEN]);
+        assert_ne!(
+            &a.device_key(&device())[..],
+            &plain.as_ref()[..DEVICE_KEY_LEN]
+        );
     }
 
     #[test]

@@ -114,14 +114,16 @@ async fn harness_with(require_nonce: bool) -> Harness {
         Some(endpoint),
     );
     sender.check_key().unwrap();
-    let relay = Arc::new(Relay::new(
-        Store::open(&dir.path().join("relay.sqlite3")).unwrap(),
-        Sealer::new(&[42; 32]),
-        sender,
-        vec![TOPIC.into(), "com.opngw.authenticator".into()],
-        false,
-    )
-    .with_require_nonce(require_nonce));
+    let relay = Arc::new(
+        Relay::new(
+            Store::open(&dir.path().join("relay.sqlite3")).unwrap(),
+            Sealer::new(&[42; 32]),
+            sender,
+            vec![TOPIC.into(), "com.opngw.authenticator".into()],
+            false,
+        )
+        .with_require_nonce(require_nonce),
+    );
     Harness {
         app: router(relay.clone()),
         relay,
@@ -300,7 +302,13 @@ async fn gone_devices_and_foreign_tokens_answer_410() {
     let h = harness().await;
     let mut cp = ControlPlane::new();
     cp.register(&h.app).await;
-    let (_, gone) = device(&h.app, &format!("dead{}", "00".repeat(30)), TOPIC, &cp.installation).await;
+    let (_, gone) = device(
+        &h.app,
+        &format!("dead{}", "00".repeat(30)),
+        TOPIC,
+        &cp.installation,
+    )
+    .await;
     let (status, body) = call(&h.app, cp.push(&gone)).await;
     assert_eq!(
         (status, body["error"].as_str()),
@@ -334,7 +342,10 @@ async fn unknown_installations_register_again() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "unknown_installation");
     cp.register(&h.app).await;
-    assert_eq!(cp.installation, real, "registering again returns the same id");
+    assert_eq!(
+        cp.installation, real,
+        "registering again returns the same id"
+    );
     let (status, _) = call(&h.app, cp.push(&token)).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
@@ -519,12 +530,24 @@ async fn blocked_installations_and_unknown_bundles_are_refused() {
     let h = harness().await;
     let mut cp = ControlPlane::new();
     cp.register(&h.app).await;
-    let (status, _) = device(&h.app, &"ab".repeat(32), "com.example.other", &cp.installation).await;
+    let (status, _) = device(
+        &h.app,
+        &"ab".repeat(32),
+        "com.example.other",
+        &cp.installation,
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = device(&h.app, "not-hex", TOPIC, &cp.installation).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    let (_, token) = device(&h.app, &"ab".repeat(32), "com.opngw.authenticator", &cp.installation).await;
+    let (_, token) = device(
+        &h.app,
+        &"ab".repeat(32),
+        "com.opngw.authenticator",
+        &cp.installation,
+    )
+    .await;
     assert!(h.relay.store.set_blocked(&cp.installation, true).unwrap());
     let (status, body) = call(&h.app, cp.push(&token)).await;
     assert_eq!(

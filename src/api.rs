@@ -339,7 +339,8 @@ async fn push(State(relay): State<Arc<Relay>>, headers: HeaderMap, body: Bytes) 
     }
     if let Err(retry) = relay
         .per_device
-        .take(relay.sealer.device_key(&device), Instant::now()) {
+        .take(relay.sealer.device_key(&device), Instant::now())
+    {
         return too_many(retry);
     }
     if let Err(e) = relay.store.count_push(&installation.id) {
