@@ -53,8 +53,8 @@ Errors are `{"error": "<code>"}`; bodies are limited to 4 KiB.
 | Request | Answer |
 |---|---|
 | `POST /v1/installations` `{"public_key": "<base64url, raw 32-byte Ed25519 key>"}` | `201 {"installation_id": "inst_…"}`; the same key always gets the same id. `400 invalid_public_key` |
-| `POST /v1/devices` `{"token": "<hex APNs token>", "environment": "sandbox" \| "production", "topic": "com.opngw.app" \| "com.opngw.authenticator", "installation": "inst_…"}` (the apps, no auth; `bundle_id` is accepted for `topic`) | `201 {"relay_token": "…"}`; the same input gives an equivalent token. `400 {"error", "message"}` with `bad_request`, `invalid_token`, `invalid_environment`, `invalid_topic` (not in `OPNGW_APN_TOPIC`) or `unknown_installation` |
-| `POST /v1/push` `{"relay_token": "…"}` with `Date`, `Content-Digest`, optionally `X-Opngw-Nonce`, and `Authorization: Signature installation="…", signature="…"` (Ed25519 over `POST\n/v1/push\n<Date>\n<Content-Digest>`, plus `\n<nonce>` with a nonce) | `204` delivered. `401 unknown_installation` (register again), `bad_signature`, `bad_digest`, `stale_date`, `bad_nonce`; `403 blocked`, `installation_mismatch` (the token belongs to another installation); `410 unregistered` / `unknown_device` (forget the device); `429 rate_limited` with `Retry-After`; `502 apns_error` |
+| `POST /v1/devices` `{"token": "<hex APNs token>", "environment": "sandbox" \| "production", "topic": "com.opngw.app" \| "com.opngw.authenticator", "installation": "inst_…", "kind"?: "alert" \| "liveactivity_start" \| "liveactivity_update"}` (the apps, no auth; `bundle_id` is accepted for `topic`; `kind` defaults to `alert`) | `201 {"relay_token": "…"}`; the same input gives an equivalent token. `400 {"error", "message"}` with `bad_request`, `invalid_token`, `invalid_environment`, `invalid_topic` (not in `OPNGW_APN_TOPIC`), `invalid_kind` or `unknown_installation` |
+| `POST /v1/push` `{"relay_token": "…"}`, or for a Live Activity `{"relay_token", "kind", "event": "start" \| "update" \| "end", "expires_at": <unix seconds>, "status"?: "pending" \| "approved" \| "denied" \| "expired"}`, with `Date`, `Content-Digest`, optionally `X-Opngw-Nonce`, and `Authorization: Signature installation="…", signature="…"` (Ed25519 over `POST\n/v1/push\n<Date>\n<Content-Digest>`, plus `\n<nonce>` with a nonce) | `204` delivered. `401 unknown_installation` (register again), `bad_signature`, `bad_digest`, `stale_date`, `bad_nonce`; `400 kind_mismatch` (the token's kind does not fit the event or the named kind), `bad_request`; `403 blocked`, `installation_mismatch` (the token belongs to another installation); `410 unregistered` / `unknown_device` (forget the device); `429 rate_limited` with `Retry-After`; `502 apns_error` |
 | `GET /healthz` | `200 ok` |
 
 Rate limits (in memory, per relay process):
@@ -65,6 +65,29 @@ Rate limits (in memory, per relay process):
 | Pushes per device | 20 | one every 6 s |
 | Installation registrations per client address | 10 | one every 6 min |
 | Device registrations per client address | 30 | one per minute |
+| Live Activity starts per push-to-start token | 5 | 5 per 10 min |
+| Live Activity updates and ends per activity token | 10 | 10 per minute |
+
+Live Activity pushes also count against the per-device limit.
+
+## Live Activities
+
+A pending sign-in request shows as a Live Activity (ADR-0163 addendum). The app registers two
+more tokens with their `kind`: the push-to-start token (`liveactivity_start`, `start` only) and
+the activity token of a request (`liveactivity_update`, `update` and `end` only). The kind is
+sealed into the relay token; any other use answers `400 kind_mismatch`.
+
+The control plane names only the kind, the event, the deadline and, at the end, the final status.
+The relay builds the payload itself and sends it with `apns-push-type: liveactivity` to
+`<topic>.push-type.liveactivity`, priority 10:
+
+- **start:** `attributes-type` `SignInActivity`, `attributes` `{"surface": null, "host": null}`
+  (the relay never learns an origin; the app shows "Sign-in request"), `content-state`
+  `{"expires_at", "status": "pending"}`, `stale-date` = `expires_at`, alert "Sign-in request".
+- **update:** `content-state` `{"expires_at", "status": "pending"}`, `stale-date` = `expires_at`.
+- **end:** `content-state` with `approved`, `denied` or `expired`; `dismissal-date` 30 s later.
+
+A deadline more than an hour ahead or a day behind is refused (`400 bad_request`).
 
 Client addresses are used for the limits only and never stored or logged. Per-device limits key
 on an HMAC-SHA256 of the APNs token under a secret derived from the seal key, so the keys cannot be

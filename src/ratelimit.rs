@@ -29,6 +29,17 @@ pub mod limits {
         burst: 20.0,
         per_second: 1.0 / 6.0,
     };
+    /// Live Activity starts per push-to-start token: 5 in 10 minutes, the same as the sign-in
+    /// request limit per account.
+    pub const LIVE_START: Rate = Rate {
+        burst: 5.0,
+        per_second: 5.0 / 600.0,
+    };
+    /// Live Activity updates and ends per activity token: 10 in a minute.
+    pub const LIVE_UPDATE: Rate = Rate {
+        burst: 10.0,
+        per_second: 10.0 / 60.0,
+    };
     /// Installation registrations per client address: 10, then one every 6 minutes.
     pub const REGISTER: Rate = Rate {
         burst: 10.0,

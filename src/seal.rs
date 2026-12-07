@@ -1,7 +1,9 @@
 //! Relay tokens: the device's APNs token, its environment, its topic (bundle id) and the relay
 //! installation of the control plane it belongs to, sealed with XChaCha20-Poly1305 under the
-//! relay's key. The relay stores none of it; a token is opened on each push, and only the
-//! installation sealed into it may push with it. Whoever holds a relay token learns nothing from it.
+//! relay's key, together with the token's kind (alert, Live Activity push-to-start or Live Activity
+//! update). The relay stores none of it; a token is opened on each push, and only the installation
+//! sealed into it may push with it, only for its kind. Whoever holds a relay token learns nothing
+//! from it.
 
 use std::path::Path;
 
@@ -11,10 +13,11 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ring::rand::{SecureRandom, SystemRandom};
 
-/// Version byte in front of every token, so the format can change later.
-const VERSION: u8 = 1;
-/// Binds the ciphertext to its purpose.
-const AAD: &[u8] = b"opngw-apn relay token v1";
+/// Version byte in front of every token: 2 carries the kind, 1 (alert only) still opens.
+const VERSION: u8 = 2;
+/// Binds the ciphertext to its purpose and version.
+const AAD: &[u8] = b"opngw-apn relay token v2";
+const AAD_V1: &[u8] = b"opngw-apn relay token v1";
 const NONCE_LEN: usize = 24;
 /// Length of [`Device::key`].
 pub const DEVICE_KEY_LEN: usize = 16;
@@ -40,6 +43,47 @@ impl Environment {
     }
 }
 
+/// What a relay token may be used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// The device token: the fixed alert.
+    Alert,
+    /// A Live Activity push-to-start token: `start` only.
+    LiveActivityStart,
+    /// A Live Activity's own token: `update` and `end` only.
+    LiveActivityUpdate,
+}
+
+impl Kind {
+    /// Parses `alert`, `liveactivity_start` or `liveactivity_update`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "alert" => Some(Self::Alert),
+            "liveactivity_start" => Some(Self::LiveActivityStart),
+            "liveactivity_update" => Some(Self::LiveActivityUpdate),
+            _ => None,
+        }
+    }
+
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Alert => 0,
+            Self::LiveActivityStart => 1,
+            Self::LiveActivityUpdate => 2,
+        }
+    }
+
+    const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Alert),
+            1 => Some(Self::LiveActivityStart),
+            2 => Some(Self::LiveActivityUpdate),
+            _ => None,
+        }
+    }
+}
+
 /// What a relay token holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -51,6 +95,8 @@ pub struct Device {
     pub topic: String,
     /// The relay installation (control plane) that may push with this token.
     pub installation: String,
+    /// What the token may be used for.
+    pub kind: Kind,
 }
 
 /// Seals and opens relay tokens.
@@ -132,11 +178,12 @@ impl Sealer {
         let installation_len =
             u8::try_from(installation.len()).map_err(|_| "installation id too long".to_owned())?;
         let mut plain =
-            Vec::with_capacity(3 + installation.len() + topic.len() + device.token.len());
+            Vec::with_capacity(4 + installation.len() + topic.len() + device.token.len());
         plain.push(match device.environment {
             Environment::Sandbox => 0,
             Environment::Production => 1,
         });
+        plain.push(device.kind.byte());
         plain.push(installation_len);
         plain.extend_from_slice(installation);
         plain.push(topic_len);
@@ -169,25 +216,30 @@ impl Sealer {
         }
         let raw = URL_SAFE_NO_PAD.decode(token).ok()?;
         let (&version, rest) = raw.split_first()?;
-        if version != VERSION || rest.len() < NONCE_LEN {
+        let aad = match version {
+            VERSION => AAD,
+            1 => AAD_V1,
+            _ => return None,
+        };
+        if rest.len() < NONCE_LEN {
             return None;
         }
         let (nonce, sealed) = rest.split_at(NONCE_LEN);
         let plain = self
             .cipher
-            .decrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: sealed,
-                    aad: AAD,
-                },
-            )
+            .decrypt(XNonce::from_slice(nonce), Payload { msg: sealed, aad })
             .ok()?;
         let (&environment, rest) = plain.split_first()?;
         let environment = match environment {
             0 => Environment::Sandbox,
             1 => Environment::Production,
             _ => return None,
+        };
+        let (kind, rest) = if version == VERSION {
+            let (&kind, rest) = rest.split_first()?;
+            (Kind::from_byte(kind)?, rest)
+        } else {
+            (Kind::Alert, rest)
         };
         let (installation, rest) = take_prefixed(rest)?;
         let (topic, token) = take_prefixed(rest)?;
@@ -199,6 +251,7 @@ impl Sealer {
             environment,
             topic: String::from_utf8(topic.to_vec()).ok()?,
             installation: String::from_utf8(installation.to_vec()).ok()?,
+            kind,
         })
     }
 }
@@ -244,7 +297,53 @@ mod tests {
             environment: Environment::Production,
             topic: "com.opngw.app".into(),
             installation: "inst_abc".into(),
+            kind: Kind::Alert,
         }
+    }
+
+    #[test]
+    fn the_kind_is_sealed_into_the_token() {
+        let sealer = Sealer::new(&[1; 32]);
+        for kind in [
+            Kind::Alert,
+            Kind::LiveActivityStart,
+            Kind::LiveActivityUpdate,
+        ] {
+            let device = Device { kind, ..device() };
+            let token = sealer.seal(&device).unwrap_or_default();
+            assert_eq!(sealer.open(&token).map(|d| d.kind), Some(kind));
+        }
+        assert_eq!(
+            Kind::parse("liveactivity_start"),
+            Some(Kind::LiveActivityStart)
+        );
+        assert_eq!(Kind::parse("liveactivity"), None);
+    }
+
+    #[test]
+    fn version_1_tokens_open_as_alerts() {
+        let sealer = Sealer::new(&[1; 32]);
+        let d = device();
+        let mut plain = vec![1, 8];
+        plain.extend_from_slice(b"inst_abc");
+        plain.push(13);
+        plain.extend_from_slice(b"com.opngw.app");
+        plain.extend_from_slice(&d.token);
+        let nonce = [7u8; NONCE_LEN];
+        let sealed = sealer
+            .cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &plain,
+                    aad: AAD_V1,
+                },
+            )
+            .unwrap_or_default();
+        let mut raw = vec![1];
+        raw.extend_from_slice(&nonce);
+        raw.extend_from_slice(&sealed);
+        assert_eq!(sealer.open(&URL_SAFE_NO_PAD.encode(raw)), Some(d));
     }
 
     #[test]

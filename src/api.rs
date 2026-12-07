@@ -2,10 +2,13 @@
 //!
 //! - `POST /v1/installations` `{"public_key"}` → `201 {"installation_id"}`: a control plane
 //!   registers its Ed25519 key, nothing else.
-//! - `POST /v1/devices` `{"token", "environment", "topic", "installation"}` → `201
-//!   {"relay_token"}`: the app seals its APNs token for its server's relay installation; the relay
+//! - `POST /v1/devices` `{"token", "environment", "topic", "installation", "kind"?}` → `201
+//!   {"relay_token"}`: the app seals its APNs token for its server's relay installation and the
+//!   token's kind (`alert` by default, `liveactivity_start` or `liveactivity_update`); the relay
 //!   stores nothing.
-//! - `POST /v1/push` `{"relay_token"}`, signed → `204`; `410` when the device is gone, `401
+//! - `POST /v1/push` `{"relay_token"}`, signed → `204`: the fixed alert. With `{"kind", "event",
+//!   "expires_at", "status"?}` a Live Activity's fixed payload instead ([`crate::live`]); `400
+//!   kind_mismatch` when the token's kind does not fit. `410` when the device is gone, `401
 //!   {"error": "unknown_installation"}` to make the control plane register again, `403
 //!   installation_mismatch` for a token of another installation, `429` when rate limited.
 //! - `GET /healthz` → `200`.
@@ -27,9 +30,10 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 
-use crate::apns::{Apns, Outcome};
+use crate::apns::{Apns, Message, Outcome};
+use crate::live::{Event, Invalid, LivePush, Status};
 use crate::ratelimit::{Limiter, limits};
-use crate::seal::{DEVICE_KEY_LEN, Device, Environment, Sealer, decode_device_token};
+use crate::seal::{DEVICE_KEY_LEN, Device, Environment, Kind, Sealer, decode_device_token};
 use crate::signature::{NonceGuard, Refusal, Signed, parse_authorization, verify};
 use crate::store::Store;
 
@@ -51,6 +55,8 @@ pub struct Relay {
     nonces: NonceGuard,
     per_installation: Limiter<String>,
     per_device: Limiter<[u8; DEVICE_KEY_LEN]>,
+    live_starts: Limiter<[u8; DEVICE_KEY_LEN]>,
+    live_updates: Limiter<[u8; DEVICE_KEY_LEN]>,
     register_per_ip: Limiter<IpAddr>,
     devices_per_ip: Limiter<IpAddr>,
 }
@@ -75,6 +81,8 @@ impl Relay {
             nonces: NonceGuard::default(),
             per_installation: Limiter::new(limits::INSTALLATION),
             per_device: Limiter::new(limits::DEVICE),
+            live_starts: Limiter::new(limits::LIVE_START),
+            live_updates: Limiter::new(limits::LIVE_UPDATE),
             register_per_ip: Limiter::new(limits::REGISTER),
             devices_per_ip: Limiter::new(limits::DEVICES),
         }
@@ -199,6 +207,9 @@ struct DeviceRequest {
     topic: String,
     /// The relay installation of the app's server (`GET /api/v1/app/push/config`).
     installation: String,
+    /// `alert` (the default), `liveactivity_start` or `liveactivity_update`.
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 async fn register_device(State(relay): State<Arc<Relay>>, parts: Parts, body: Bytes) -> Response {
@@ -220,6 +231,17 @@ async fn register_device(State(relay): State<Arc<Relay>>, parts: Parts, body: By
             StatusCode::BAD_REQUEST,
             "invalid_token",
             "token must be the APNs device token in hex",
+        );
+    };
+    let Some(kind) = request
+        .kind
+        .as_deref()
+        .map_or(Some(Kind::Alert), Kind::parse)
+    else {
+        return error_with(
+            StatusCode::BAD_REQUEST,
+            "invalid_kind",
+            "kind must be alert, liveactivity_start or liveactivity_update",
         );
     };
     let Some(environment) = Environment::parse(&request.environment) else {
@@ -252,6 +274,7 @@ async fn register_device(State(relay): State<Arc<Relay>>, parts: Parts, body: By
         environment,
         topic: request.topic,
         installation: request.installation,
+        kind,
     };
     match relay.sealer.seal(&device) {
         Ok(relay_token) => (
@@ -267,6 +290,52 @@ async fn register_device(State(relay): State<Arc<Relay>>, parts: Parts, body: By
 #[serde(deny_unknown_fields)]
 struct PushRequest {
     relay_token: String,
+    /// The token's kind, for a Live Activity.
+    #[serde(default)]
+    kind: Option<String>,
+    /// `start`, `update` or `end`.
+    #[serde(default)]
+    event: Option<String>,
+    /// The request's deadline, Unix seconds.
+    #[serde(default)]
+    expires_at: Option<i64>,
+    /// `pending`, or the final `approved`, `denied` or `expired` of an end.
+    #[serde(default)]
+    status: Option<String>,
+}
+
+impl PushRequest {
+    /// What to send for a device of `sealed` kind, or the refusal.
+    fn message(&self, sealed: Kind, now: SystemTime) -> Result<Message, Response> {
+        let bad = || error(StatusCode::BAD_REQUEST, "bad_request");
+        let mismatch = || error(StatusCode::BAD_REQUEST, "kind_mismatch");
+        let Some(named) = self.kind.as_deref() else {
+            if self.event.is_some() || self.expires_at.is_some() || self.status.is_some() {
+                return Err(bad());
+            }
+            return if sealed == Kind::Alert {
+                Ok(Message::Alert)
+            } else {
+                Err(mismatch())
+            };
+        };
+        let named = Kind::parse(named).ok_or_else(bad)?;
+        let event = self
+            .event
+            .as_deref()
+            .and_then(Event::parse)
+            .ok_or_else(bad)?;
+        let expires_at = self.expires_at.ok_or_else(bad)?;
+        let status = match self.status.as_deref() {
+            None => None,
+            Some(status) => Some(Status::parse(status).ok_or_else(bad)?),
+        };
+        match LivePush::check(sealed, named, event, expires_at, status, now) {
+            Ok(push) => Ok(Message::LiveActivity(push.payload(now))),
+            Err(Invalid::KindMismatch) => Err(mismatch()),
+            Err(Invalid::BadRequest) => Err(bad()),
+        }
+    }
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -337,16 +406,23 @@ async fn push(State(relay): State<Arc<Relay>>, headers: HeaderMap, body: Bytes) 
     if device.installation != installation.id {
         return error(StatusCode::FORBIDDEN, "installation_mismatch");
     }
-    if let Err(retry) = relay
-        .per_device
-        .take(relay.sealer.device_key(&device), Instant::now())
-    {
+    let message = match request.message(device.kind, SystemTime::now()) {
+        Ok(message) => message,
+        Err(refusal) => return refusal,
+    };
+    let key = relay.sealer.device_key(&device);
+    let per_kind = match device.kind {
+        Kind::Alert => Ok(()),
+        Kind::LiveActivityStart => relay.live_starts.take(key, Instant::now()),
+        Kind::LiveActivityUpdate => relay.live_updates.take(key, Instant::now()),
+    };
+    if let Err(retry) = per_kind.and_then(|()| relay.per_device.take(key, Instant::now())) {
         return too_many(retry);
     }
     if let Err(e) = relay.store.count_push(&installation.id) {
         tracing::warn!(error = e, "cannot count a push");
     }
-    match relay.apns.send(&device).await {
+    match relay.apns.send(&device, message).await {
         Outcome::Delivered => StatusCode::NO_CONTENT.into_response(),
         Outcome::Gone => error(StatusCode::GONE, "unregistered"),
         Outcome::Throttled => too_many(Duration::from_secs(60)),

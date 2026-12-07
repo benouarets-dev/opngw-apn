@@ -31,6 +31,15 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// replaces with the real text it fetches from its own server. The same as opngw-control's.
 pub const PAYLOAD: &str = r#"{"aps":{"alert":{"title":"opngw","body":"New activity"},"mutable-content":1,"sound":"default","interruption-level":"time-sensitive"},"opngw":{}}"#;
 
+/// What goes to APNs: the push type, the topic suffix and the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    /// The fixed alert ([`PAYLOAD`]), `apns-push-type: alert`.
+    Alert,
+    /// A Live Activity payload, `apns-push-type: liveactivity` to `<topic>.push-type.liveactivity`.
+    LiveActivity(String),
+}
+
 /// What APNs said about a push.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -143,8 +152,8 @@ impl Apns {
             .take();
     }
 
-    /// Sends the fixed alert to a device.
-    pub async fn send(&self, device: &Device) -> Outcome {
+    /// Sends a message to a device.
+    pub async fn send(&self, device: &Device, message: Message) -> Outcome {
         let base = match (&self.endpoint, device.environment) {
             (Some(url), _) => url.clone(),
             (None, Environment::Sandbox) => SANDBOX.to_owned(),
@@ -156,11 +165,26 @@ impl Apns {
         };
         let request = Request::post(format!("{base}/3/device/{}", encode_hex(&device.token)))
             .header(header::AUTHORIZATION, format!("bearer {token}"))
-            .header("apns-topic", &device.topic)
-            .header("apns-push-type", "alert")
+            .header(
+                "apns-topic",
+                match message {
+                    Message::Alert => device.topic.clone(),
+                    Message::LiveActivity(_) => format!("{}.push-type.liveactivity", device.topic),
+                },
+            )
+            .header(
+                "apns-push-type",
+                match message {
+                    Message::Alert => "alert",
+                    Message::LiveActivity(_) => "liveactivity",
+                },
+            )
             .header("apns-priority", "10")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from_static(PAYLOAD.as_bytes())));
+            .body(Full::new(match message {
+                Message::Alert => Bytes::from_static(PAYLOAD.as_bytes()),
+                Message::LiveActivity(payload) => Bytes::from(payload),
+            }));
         let request = match request {
             Ok(request) => request,
             Err(e) => return Outcome::Failed(e.to_string()),

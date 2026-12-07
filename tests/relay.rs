@@ -185,9 +185,21 @@ impl ControlPlane {
 
     /// With a nonce, the signed string gets it as a fifth line and `X-Opngw-Nonce` carries it.
     fn push_signed(&self, relay_token: &str, at: SystemTime, nonce: Option<&str>) -> Request<Body> {
-        let body = serde_json::json!({ "relay_token": relay_token })
-            .to_string()
-            .into_bytes();
+        self.push_body(
+            &serde_json::json!({ "relay_token": relay_token }),
+            at,
+            nonce,
+        )
+    }
+
+    /// A signed push with any body, as opngw-control's `Relay::push` sends it.
+    fn push_body(
+        &self,
+        body: &serde_json::Value,
+        at: SystemTime,
+        nonce: Option<&str>,
+    ) -> Request<Body> {
+        let body = body.to_string().into_bytes();
         let date = httpdate::fmt_http_date(at);
         let digest = format!(
             "sha-256=:{}:",
@@ -248,6 +260,196 @@ async fn device(
         status,
         body["relay_token"].as_str().unwrap_or_default().to_owned(),
     )
+}
+
+/// A Live Activity token's registration.
+async fn live_device(
+    app: &Router,
+    token_hex: &str,
+    installation: &str,
+    kind: &str,
+) -> (StatusCode, String) {
+    let (status, body) = call(
+        app,
+        post_json(
+            "/v1/devices",
+            &serde_json::json!({
+                "token": token_hex,
+                "environment": "production",
+                "topic": TOPIC,
+                "installation": installation,
+                "kind": kind,
+            }),
+        ),
+    )
+    .await;
+    (
+        status,
+        body["relay_token"].as_str().unwrap_or_default().to_owned(),
+    )
+}
+
+fn unix_now() -> i64 {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn live_activities_start_and_end_with_fixed_payloads_and_matching_kinds() {
+    let h = harness().await;
+    let mut cp = ControlPlane::new();
+    assert_eq!(cp.register(&h.app).await, StatusCode::CREATED);
+    let start_hex = "c1".repeat(32);
+    let activity_hex = "c2".repeat(32);
+    let (status, start_token) =
+        live_device(&h.app, &start_hex, &cp.installation, "liveactivity_start").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, activity_token) = live_device(
+        &h.app,
+        &activity_hex,
+        &cp.installation,
+        "liveactivity_update",
+    )
+    .await;
+    let (_, alert_token) = device(&h.app, &"c3".repeat(32), TOPIC, &cp.installation).await;
+    let (status, body) = call(
+        &h.app,
+        post_json(
+            "/v1/devices",
+            &serde_json::json!({"token": "c4".repeat(32), "environment": "production",
+                "topic": TOPIC, "installation": cp.installation, "kind": "liveactivity"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_kind");
+
+    let expires = unix_now() + 120;
+    let start = |token: &str| {
+        serde_json::json!({"relay_token": token, "kind": "liveactivity_start",
+            "event": "start", "expires_at": expires})
+    };
+    let end = |token: &str, kind: &str| {
+        serde_json::json!({"relay_token": token, "kind": kind,
+            "event": "end", "expires_at": expires, "status": "denied"})
+    };
+    let now = SystemTime::now();
+    let (status, _) = call(&h.app, cp.push_body(&start(&start_token), now, None)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &h.app,
+        cp.push_body(&end(&activity_token, "liveactivity_update"), now, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let seen = h.apns.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].device, start_hex);
+    assert_eq!(seen[0].push_type, "liveactivity");
+    assert_eq!(seen[0].topic, format!("{TOPIC}.push-type.liveactivity"));
+    let payload: serde_json::Value = serde_json::from_slice(&seen[0].body).unwrap();
+    assert_eq!(payload["aps"]["event"], "start");
+    assert_eq!(payload["aps"]["attributes-type"], "SignInActivity");
+    assert_eq!(
+        payload["aps"]["attributes"],
+        serde_json::json!({"surface": null, "host": null}),
+        "the relay never learns an origin"
+    );
+    assert_eq!(
+        payload["aps"]["content-state"],
+        serde_json::json!({"expires_at": expires, "status": "pending"})
+    );
+    assert_eq!(payload["aps"]["stale-date"], expires);
+    assert_eq!(payload["aps"]["alert"]["title"], "Sign-in request");
+    let payload: serde_json::Value = serde_json::from_slice(&seen[1].body).unwrap();
+    assert_eq!(seen[1].device, activity_hex);
+    assert_eq!(payload["aps"]["event"], "end");
+    assert_eq!(payload["aps"]["content-state"]["status"], "denied");
+    let dismissal = payload["aps"]["dismissal-date"].as_i64().unwrap();
+    assert!((unix_now() + 25..=unix_now() + 31).contains(&dismissal));
+
+    // Each kind only for its events; a plain push only to a device token.
+    for body in [
+        end(&start_token, "liveactivity_start"),
+        end(&start_token, "liveactivity_update"),
+        start(&activity_token),
+        start(&alert_token),
+        serde_json::json!({"relay_token": start_token}),
+        serde_json::json!({"relay_token": activity_token}),
+    ] {
+        let (status, answer) = call(&h.app, cp.push_body(&body, now, None)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(answer["error"], "kind_mismatch", "{body}");
+    }
+    // Malformed Live Activity pushes.
+    for body in [
+        serde_json::json!({"relay_token": alert_token, "event": "start"}),
+        serde_json::json!({"relay_token": start_token, "kind": "liveactivity_start", "event": "start"}),
+        serde_json::json!({"relay_token": activity_token, "kind": "liveactivity_update",
+            "event": "end", "expires_at": expires}),
+        serde_json::json!({"relay_token": start_token, "kind": "liveactivity_start",
+            "event": "start", "expires_at": expires + 7_200}),
+        serde_json::json!({"relay_token": start_token, "kind": "liveactivity_start",
+            "event": "start", "expires_at": expires, "host": "console.example.com"}),
+    ] {
+        let (status, answer) = call(&h.app, cp.push_body(&body, now, None)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(answer["error"], "bad_request", "{body}");
+    }
+    assert_eq!(
+        h.apns.lock().unwrap().len(),
+        2,
+        "nothing refused reached APNs"
+    );
+}
+
+#[tokio::test]
+async fn live_activity_tokens_are_rate_limited_per_kind() {
+    let h = harness().await;
+    let mut cp = ControlPlane::new();
+    assert_eq!(cp.register(&h.app).await, StatusCode::CREATED);
+    let (_, start_token) = live_device(
+        &h.app,
+        &"d1".repeat(32),
+        &cp.installation,
+        "liveactivity_start",
+    )
+    .await;
+    let (_, activity_token) = live_device(
+        &h.app,
+        &"d2".repeat(32),
+        &cp.installation,
+        "liveactivity_update",
+    )
+    .await;
+    let expires = unix_now() + 120;
+    let now = SystemTime::now();
+    let start = serde_json::json!({"relay_token": start_token, "kind": "liveactivity_start",
+        "event": "start", "expires_at": expires});
+    for _ in 0..5 {
+        let (status, _) = call(&h.app, cp.push_body(&start, now, None)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (status, _) = call(&h.app, cp.push_body(&start, now, None)).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "5 starts in 10 minutes"
+    );
+    let update = serde_json::json!({"relay_token": activity_token, "kind": "liveactivity_update",
+        "event": "update", "expires_at": expires});
+    for _ in 0..10 {
+        let (status, _) = call(&h.app, cp.push_body(&update, now, None)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (status, _) = call(&h.app, cp.push_body(&update, now, None)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "10 updates a minute");
 }
 
 #[tokio::test]
