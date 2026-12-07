@@ -101,6 +101,10 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
+    harness_with(false).await
+}
+
+async fn harness_with(require_nonce: bool) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let (endpoint, apns) = mock_apns().await;
     let sender = Apns::new(
@@ -116,7 +120,8 @@ async fn harness() -> Harness {
         sender,
         vec![TOPIC.into(), "com.opngw.authenticator".into()],
         false,
-    ));
+    )
+    .with_require_nonce(require_nonce));
     Harness {
         app: router(relay.clone()),
         relay,
@@ -173,6 +178,11 @@ impl ControlPlane {
     }
 
     fn push_at(&self, relay_token: &str, at: SystemTime) -> Request<Body> {
+        self.push_signed(relay_token, at, None)
+    }
+
+    /// With a nonce, the signed string gets it as a fifth line and `X-Opngw-Nonce` carries it.
+    fn push_signed(&self, relay_token: &str, at: SystemTime, nonce: Option<&str>) -> Request<Body> {
         let body = serde_json::json!({ "relay_token": relay_token })
             .to_string()
             .into_bytes();
@@ -181,10 +191,16 @@ impl ControlPlane {
             "sha-256=:{}:",
             STANDARD.encode(ring::digest::digest(&ring::digest::SHA256, &body))
         );
-        let signature = self
-            .key
-            .sign(format!("POST\n/v1/push\n{date}\n{digest}").as_bytes());
-        Request::post("/v1/push")
+        let signed = match nonce {
+            Some(nonce) => format!("POST\n/v1/push\n{date}\n{digest}\n{nonce}"),
+            None => format!("POST\n/v1/push\n{date}\n{digest}"),
+        };
+        let signature = self.key.sign(signed.as_bytes());
+        let mut request = Request::post("/v1/push");
+        if let Some(nonce) = nonce {
+            request = request.header("x-opngw-nonce", nonce);
+        }
+        request
             .header("content-type", "application/json")
             .header("accept", "application/json")
             .header("date", date)
@@ -206,7 +222,13 @@ impl ControlPlane {
     }
 }
 
-async fn device(app: &Router, token_hex: &str, bundle: &str) -> (StatusCode, String) {
+/// The apps' registration (opngw-app `src/lib/push.ts`).
+async fn device(
+    app: &Router,
+    token_hex: &str,
+    topic: &str,
+    installation: &str,
+) -> (StatusCode, String) {
     let (status, body) = call(
         app,
         post_json(
@@ -214,7 +236,8 @@ async fn device(app: &Router, token_hex: &str, bundle: &str) -> (StatusCode, Str
             &serde_json::json!({
                 "token": token_hex,
                 "environment": "production",
-                "bundle_id": bundle,
+                "topic": topic,
+                "installation": installation,
             }),
         ),
     )
@@ -236,7 +259,7 @@ async fn a_signed_push_reaches_apns_with_the_fixed_payload() {
     assert_eq!(cp.installation, first, "the same key keeps its id");
 
     let token_hex = "ab".repeat(32);
-    let (status, relay_token) = device(&h.app, &token_hex, TOPIC).await;
+    let (status, relay_token) = device(&h.app, &token_hex, TOPIC, &cp.installation).await;
     assert_eq!(status, StatusCode::CREATED);
     assert!(!relay_token.contains(&token_hex));
 
@@ -277,7 +300,7 @@ async fn gone_devices_and_foreign_tokens_answer_410() {
     let h = harness().await;
     let mut cp = ControlPlane::new();
     cp.register(&h.app).await;
-    let (_, gone) = device(&h.app, &format!("dead{}", "00".repeat(30)), TOPIC).await;
+    let (_, gone) = device(&h.app, &format!("dead{}", "00".repeat(30)), TOPIC, &cp.installation).await;
     let (status, body) = call(&h.app, cp.push(&gone)).await;
     assert_eq!(
         (status, body["error"].as_str()),
@@ -287,10 +310,10 @@ async fn gone_devices_and_foreign_tokens_answer_410() {
     let foreign = Sealer::new(&[1; 32]);
     let other = foreign
         .seal(&opngw_apn::seal::Device {
-            id: [0; 16],
             token: vec![1; 32],
             environment: opngw_apn::seal::Environment::Production,
             topic: TOPIC.into(),
+            installation: cp.installation.clone(),
         })
         .unwrap();
     let (status, _) = call(&h.app, cp.push(&other)).await;
@@ -303,13 +326,140 @@ async fn gone_devices_and_foreign_tokens_answer_410() {
 async fn unknown_installations_register_again() {
     let h = harness().await;
     let mut cp = ControlPlane::new();
+    cp.register(&h.app).await;
+    let (_, token) = device(&h.app, &"ab".repeat(32), TOPIC, &cp.installation).await;
+    let real = cp.installation.clone();
     cp.installation = "inst_forgotten".into();
-    let (_, token) = device(&h.app, &"ab".repeat(32), TOPIC).await;
     let (status, body) = call(&h.app, cp.push(&token)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "unknown_installation");
     cp.register(&h.app).await;
+    assert_eq!(cp.installation, real, "registering again returns the same id");
     let (status, _) = call(&h.app, cp.push(&token)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn devices_register_with_the_apps_format() {
+    let h = harness().await;
+    let mut cp = ControlPlane::new();
+    cp.register(&h.app).await;
+
+    // The apps' field is `topic`; `bundle_id` is accepted as an alias.
+    let (status, body) = call(
+        &h.app,
+        post_json(
+            "/v1/devices",
+            &serde_json::json!({
+                "token": "ab".repeat(32),
+                "environment": "sandbox",
+                "bundle_id": TOPIC,
+                "installation": cp.installation,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(body["relay_token"].is_string());
+
+    // Equivalent input, equivalent token: both open to the same device.
+    let (_, a) = device(&h.app, &"ab".repeat(32), TOPIC, &cp.installation).await;
+    let (_, b) = device(&h.app, &"ab".repeat(32), TOPIC, &cp.installation).await;
+    assert_eq!(h.relay.sealer.open(&a), h.relay.sealer.open(&b));
+
+    for (body, code) in [
+        (
+            serde_json::json!({"token": "ab".repeat(32), "environment": "production", "topic": TOPIC, "installation": "inst_nobody"}),
+            "unknown_installation",
+        ),
+        (
+            serde_json::json!({"token": "ab".repeat(32), "environment": "production", "topic": TOPIC}),
+            "bad_request",
+        ),
+        (
+            serde_json::json!({"token": "xyz", "environment": "production", "topic": TOPIC, "installation": cp.installation}),
+            "invalid_token",
+        ),
+        (
+            serde_json::json!({"token": "ab".repeat(32), "environment": "staging", "topic": TOPIC, "installation": cp.installation}),
+            "invalid_environment",
+        ),
+        (
+            serde_json::json!({"token": "ab".repeat(32), "environment": "production", "topic": "com.example.other", "installation": cp.installation}),
+            "invalid_topic",
+        ),
+    ] {
+        let (status, answer) = call(&h.app, post_json("/v1/devices", &body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{code}");
+        assert_eq!(answer["error"], code);
+        assert!(answer["message"].is_string(), "{code} has a message");
+    }
+}
+
+#[tokio::test]
+async fn a_relay_token_works_only_for_its_installation() {
+    let h = harness().await;
+    let mut owner = ControlPlane::new();
+    owner.register(&h.app).await;
+    let mut thief = ControlPlane::new();
+    thief.register(&h.app).await;
+    let (_, token) = device(&h.app, &"ab".repeat(32), TOPIC, &owner.installation).await;
+
+    let (status, body) = call(&h.app, thief.push(&token)).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::FORBIDDEN, Some("installation_mismatch"))
+    );
+    assert!(h.apns.lock().unwrap().is_empty());
+    let (status, _) = call(&h.app, owner.push(&token)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn nonces_are_checked_when_present_and_required_when_configured() {
+    let h = harness().await;
+    let mut cp = ControlPlane::new();
+    cp.register(&h.app).await;
+    let (_, token) = device(&h.app, &"ab".repeat(32), TOPIC, &cp.installation).await;
+    let nonce = URL_SAFE_NO_PAD.encode([3u8; 16]);
+    let now = SystemTime::now();
+
+    let (status, _) = call(&h.app, cp.push_signed(&token, now, Some(&nonce))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(&h.app, cp.push_signed(&token, now, Some(&nonce))).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("bad_nonce")),
+        "a nonce is used once"
+    );
+    let old = now - Duration::from_secs(90);
+    let other = URL_SAFE_NO_PAD.encode([4u8; 16]);
+    let (status, body) = call(&h.app, cp.push_signed(&token, old, Some(&other))).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("stale_date")),
+        "with a nonce, 60 s of skew"
+    );
+    // Without a nonce the four-line format still works...
+    let (status, _) = call(&h.app, cp.push(&token)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // ...unless the relay requires one.
+    let strict = harness_with(true).await;
+    let mut cp = ControlPlane::new();
+    cp.register(&strict.app).await;
+    let (_, token) = device(&strict.app, &"ab".repeat(32), TOPIC, &cp.installation).await;
+    let (status, body) = call(&strict.app, cp.push(&token)).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("bad_nonce"))
+    );
+    let fresh = URL_SAFE_NO_PAD.encode([5u8; 16]);
+    let (status, _) = call(
+        &strict.app,
+        cp.push_signed(&token, SystemTime::now(), Some(&fresh)),
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
@@ -318,7 +468,7 @@ async fn bad_signatures_and_stale_dates_are_refused() {
     let h = harness().await;
     let mut cp = ControlPlane::new();
     cp.register(&h.app).await;
-    let (_, token) = device(&h.app, &"ab".repeat(32), TOPIC).await;
+    let (_, token) = device(&h.app, &"ab".repeat(32), TOPIC, &cp.installation).await;
 
     // Another key claiming the installation.
     let mut impostor = ControlPlane::new();
@@ -369,12 +519,12 @@ async fn blocked_installations_and_unknown_bundles_are_refused() {
     let h = harness().await;
     let mut cp = ControlPlane::new();
     cp.register(&h.app).await;
-    let (status, _) = device(&h.app, &"ab".repeat(32), "com.example.other").await;
+    let (status, _) = device(&h.app, &"ab".repeat(32), "com.example.other", &cp.installation).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = device(&h.app, "not-hex", TOPIC).await;
+    let (status, _) = device(&h.app, "not-hex", TOPIC, &cp.installation).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    let (_, token) = device(&h.app, &"ab".repeat(32), "com.opngw.authenticator").await;
+    let (_, token) = device(&h.app, &"ab".repeat(32), "com.opngw.authenticator", &cp.installation).await;
     assert!(h.relay.store.set_blocked(&cp.installation, true).unwrap());
     let (status, body) = call(&h.app, cp.push(&token)).await;
     assert_eq!(
@@ -389,7 +539,7 @@ async fn pushes_to_one_device_are_rate_limited() {
     let h = harness().await;
     let mut cp = ControlPlane::new();
     cp.register(&h.app).await;
-    let (_, token) = device(&h.app, &"ab".repeat(32), TOPIC).await;
+    let (_, token) = device(&h.app, &"ab".repeat(32), TOPIC, &cp.installation).await;
     let mut limited = None;
     for i in 0..25 {
         let at = SystemTime::now() + Duration::from_millis(i);

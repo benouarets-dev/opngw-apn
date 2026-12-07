@@ -1,6 +1,7 @@
-//! Relay tokens: the device's APNs token, its environment and bundle id, sealed with
-//! XChaCha20-Poly1305 under the relay's key and bound to a random device id. The relay stores none
-//! of it; a token is opened on each push. Whoever holds a relay token learns nothing from it.
+//! Relay tokens: the device's APNs token, its environment, its topic (bundle id) and the relay
+//! installation of the control plane it belongs to, sealed with XChaCha20-Poly1305 under the
+//! relay's key. The relay stores none of it; a token is opened on each push, and only the
+//! installation sealed into it may push with it. Whoever holds a relay token learns nothing from it.
 
 use std::path::Path;
 
@@ -15,8 +16,8 @@ const VERSION: u8 = 1;
 /// Binds the ciphertext to its purpose.
 const AAD: &[u8] = b"opngw-apn relay token v1";
 const NONCE_LEN: usize = 24;
-/// Device ids are random and exist for per-device rate limits only.
-pub const DEVICE_ID_LEN: usize = 16;
+/// Length of [`Device::key`].
+pub const DEVICE_KEY_LEN: usize = 16;
 
 /// The APNs environment of a device token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,14 +43,26 @@ impl Environment {
 /// What a relay token holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
-    /// Random per registration; never tied to a person or a server.
-    pub id: [u8; DEVICE_ID_LEN],
     /// The APNs device token (raw bytes, sent to Apple in hex).
     pub token: Vec<u8>,
     /// Which APNs endpoint the token belongs to.
     pub environment: Environment,
     /// The bundle id the token was issued for (the APNs topic).
     pub topic: String,
+    /// The relay installation (control plane) that may push with this token.
+    pub installation: String,
+}
+
+impl Device {
+    /// A stable key for per-device rate limits: SHA-256 of the APNs token, truncated. Kept in
+    /// memory only.
+    #[must_use]
+    pub fn key(&self) -> [u8; DEVICE_KEY_LEN] {
+        let hash = ring::digest::digest(&ring::digest::SHA256, &self.token);
+        let mut key = [0; DEVICE_KEY_LEN];
+        key.copy_from_slice(&hash.as_ref()[..DEVICE_KEY_LEN]);
+        key
+    }
 }
 
 /// Seals and opens relay tokens.
@@ -110,13 +123,18 @@ impl Sealer {
     /// Seals a device into a relay token (base64url, no padding).
     pub fn seal(&self, device: &Device) -> Result<String, String> {
         let topic = device.topic.as_bytes();
-        let topic_len = u8::try_from(topic.len()).map_err(|_| "bundle id too long".to_owned())?;
-        let mut plain = Vec::with_capacity(2 + DEVICE_ID_LEN + topic.len() + device.token.len());
+        let topic_len = u8::try_from(topic.len()).map_err(|_| "topic too long".to_owned())?;
+        let installation = device.installation.as_bytes();
+        let installation_len =
+            u8::try_from(installation.len()).map_err(|_| "installation id too long".to_owned())?;
+        let mut plain =
+            Vec::with_capacity(3 + installation.len() + topic.len() + device.token.len());
         plain.push(match device.environment {
             Environment::Sandbox => 0,
             Environment::Production => 1,
         });
-        plain.extend_from_slice(&device.id);
+        plain.push(installation_len);
+        plain.extend_from_slice(installation);
         plain.push(topic_len);
         plain.extend_from_slice(topic);
         plain.extend_from_slice(&device.token);
@@ -167,23 +185,25 @@ impl Sealer {
             1 => Environment::Production,
             _ => return None,
         };
-        if rest.len() < DEVICE_ID_LEN + 1 {
+        let (installation, rest) = take_prefixed(rest)?;
+        let (topic, token) = take_prefixed(rest)?;
+        if token.is_empty() {
             return None;
         }
-        let (id, rest) = rest.split_at(DEVICE_ID_LEN);
-        let (&topic_len, rest) = rest.split_first()?;
-        let topic_len = usize::from(topic_len);
-        if rest.len() <= topic_len {
-            return None;
-        }
-        let (topic, token) = rest.split_at(topic_len);
         Some(Device {
-            id: id.try_into().ok()?,
             token: token.to_vec(),
             environment,
             topic: String::from_utf8(topic.to_vec()).ok()?,
+            installation: String::from_utf8(installation.to_vec()).ok()?,
         })
     }
+}
+
+/// Splits a one-byte length prefix and its bytes off the front.
+fn take_prefixed(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&len, rest) = bytes.split_first()?;
+    let len = usize::from(len);
+    (rest.len() >= len).then(|| rest.split_at(len))
 }
 
 /// Decodes a hex APNs device token (32 to 100 bytes).
@@ -216,10 +236,10 @@ mod tests {
 
     fn device() -> Device {
         Device {
-            id: [7; DEVICE_ID_LEN],
             token: decode_device_token(&"ab".repeat(32)).unwrap_or_default(),
             environment: Environment::Production,
             topic: "com.opngw.app".into(),
+            installation: "inst_abc".into(),
         }
     }
 
@@ -231,6 +251,7 @@ mod tests {
         assert_ne!(a, b, "random nonce per token");
         assert_eq!(sealer.open(&a), Some(device()));
         assert!(!a.contains("abab"), "the APNs token is not visible");
+        assert_eq!(device().key(), device().key(), "rate-limit key is stable");
     }
 
     #[test]

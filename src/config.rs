@@ -26,6 +26,9 @@ pub struct Config {
     /// Take the client address from the last `X-Forwarded-For` hop (`OPNGW_APN_TRUST_FORWARDED=1`),
     /// for running behind opngw's gateway. Only used for rate limits, never stored.
     pub trust_forwarded: bool,
+    /// Refuse pushes without `X-Opngw-Nonce` (`OPNGW_APN_REQUIRE_NONCE=1`), once every control
+    /// plane sends one.
+    pub require_nonce: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -76,6 +79,7 @@ impl Config {
                 .ok()
                 .filter(|v| !v.is_empty()),
             trust_forwarded: std::env::var("OPNGW_APN_TRUST_FORWARDED").as_deref() == Ok("1"),
+            require_nonce: std::env::var("OPNGW_APN_REQUIRE_NONCE").as_deref() == Ok("1"),
         })
     }
 }

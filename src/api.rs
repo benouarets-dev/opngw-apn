@@ -2,11 +2,12 @@
 //!
 //! - `POST /v1/installations` `{"public_key"}` → `201 {"installation_id"}`: a control plane
 //!   registers its Ed25519 key, nothing else.
-//! - `POST /v1/devices` `{"token", "environment", "bundle_id"}` → `201 {"relay_token"}`: the app
-//!   seals its APNs token; the relay stores nothing.
+//! - `POST /v1/devices` `{"token", "environment", "topic", "installation"}` → `201
+//!   {"relay_token"}`: the app seals its APNs token for its server's relay installation; the relay
+//!   stores nothing.
 //! - `POST /v1/push` `{"relay_token"}`, signed → `204`; `410` when the device is gone, `401
-//!   {"error": "unknown_installation"}` to make the control plane register again, `429` when rate
-//!   limited.
+//!   {"error": "unknown_installation"}` to make the control plane register again, `403
+//!   installation_mismatch` for a token of another installation, `429` when rate limited.
 //! - `GET /healthz` → `200`.
 //!
 //! No request body, token or key is ever logged.
@@ -28,8 +29,8 @@ use serde::Deserialize;
 
 use crate::apns::{Apns, Outcome};
 use crate::ratelimit::{Limiter, limits};
-use crate::seal::{DEVICE_ID_LEN, Device, Environment, Sealer, decode_device_token};
-use crate::signature::{parse_authorization, verify};
+use crate::seal::{DEVICE_KEY_LEN, Device, Environment, Sealer, decode_device_token};
+use crate::signature::{NonceGuard, Refusal, Signed, parse_authorization, verify};
 use crate::store::Store;
 
 /// Shared state of the handlers.
@@ -45,8 +46,11 @@ pub struct Relay {
     pub topics: Vec<String>,
     /// Use the last `X-Forwarded-For` hop as the client address.
     pub trust_forwarded: bool,
+    /// Refuse pushes without `X-Opngw-Nonce` (`OPNGW_APN_REQUIRE_NONCE=1`).
+    pub require_nonce: bool,
+    nonces: NonceGuard,
     per_installation: Limiter<String>,
-    per_device: Limiter<[u8; DEVICE_ID_LEN]>,
+    per_device: Limiter<[u8; DEVICE_KEY_LEN]>,
     register_per_ip: Limiter<IpAddr>,
     devices_per_ip: Limiter<IpAddr>,
 }
@@ -67,11 +71,20 @@ impl Relay {
             apns,
             topics,
             trust_forwarded,
+            require_nonce: false,
+            nonces: NonceGuard::default(),
             per_installation: Limiter::new(limits::INSTALLATION),
             per_device: Limiter::new(limits::DEVICE),
             register_per_ip: Limiter::new(limits::REGISTER),
             devices_per_ip: Limiter::new(limits::DEVICES),
         }
+    }
+
+    /// Requires `X-Opngw-Nonce` on every push.
+    #[must_use]
+    pub fn with_require_nonce(mut self, require: bool) -> Self {
+        self.require_nonce = require;
+        self
     }
 }
 
@@ -88,6 +101,15 @@ pub fn router(relay: Arc<Relay>) -> Router {
 
 fn error(status: StatusCode, code: &str) -> Response {
     (status, axum::Json(serde_json::json!({ "error": code }))).into_response()
+}
+
+/// An error with a human-readable message, as the apps show it.
+fn error_with(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        axum::Json(serde_json::json!({ "error": code, "message": message })),
+    )
+        .into_response()
 }
 
 fn too_many(retry_after: Duration) -> Response {
@@ -164,12 +186,19 @@ async fn register_installation(
     }
 }
 
+/// The apps' registration (opngw-app `src/lib/push.ts`, Authenticator alike).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeviceRequest {
+    /// The APNs device token in hex.
     token: String,
+    /// `sandbox` or `production`.
     environment: String,
-    bundle_id: String,
+    /// The app's bundle id (`bundle_id` is accepted as an alias).
+    #[serde(alias = "bundle_id")]
+    topic: String,
+    /// The relay installation of the app's server (`GET /api/v1/app/push/config`).
+    installation: String,
 }
 
 async fn register_device(State(relay): State<Arc<Relay>>, parts: Parts, body: Bytes) -> Response {
@@ -180,26 +209,49 @@ async fn register_device(State(relay): State<Arc<Relay>>, parts: Parts, body: By
         return too_many(retry);
     }
     let Some(request) = json::<DeviceRequest>(&body) else {
-        return error(StatusCode::BAD_REQUEST, "bad_request");
+        return error_with(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "expected {token, environment, topic, installation}",
+        );
     };
     let Some(token) = decode_device_token(&request.token) else {
-        return error(StatusCode::BAD_REQUEST, "invalid_token");
+        return error_with(
+            StatusCode::BAD_REQUEST,
+            "invalid_token",
+            "token must be the APNs device token in hex",
+        );
     };
     let Some(environment) = Environment::parse(&request.environment) else {
-        return error(StatusCode::BAD_REQUEST, "invalid_environment");
+        return error_with(
+            StatusCode::BAD_REQUEST,
+            "invalid_environment",
+            "environment must be sandbox or production",
+        );
     };
-    if !relay.topics.contains(&request.bundle_id) {
-        return error(StatusCode::BAD_REQUEST, "unknown_bundle_id");
+    if !relay.topics.contains(&request.topic) {
+        return error_with(
+            StatusCode::BAD_REQUEST,
+            "invalid_topic",
+            "topic is not an app this relay serves",
+        );
     }
-    let id = match relay.sealer.random::<DEVICE_ID_LEN>() {
-        Ok(id) => id,
-        Err(e) => return internal("device id", &e),
-    };
+    match relay.store.get(&request.installation) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return error_with(
+                StatusCode::BAD_REQUEST,
+                "unknown_installation",
+                "installation is not registered at this relay",
+            );
+        }
+        Err(e) => return internal("load installation", &e),
+    }
     let device = Device {
-        id,
         token,
         environment,
-        topic: request.bundle_id,
+        topic: request.topic,
+        installation: request.installation,
     };
     match relay.sealer.seal(&device) {
         Ok(relay_token) => (
@@ -231,20 +283,34 @@ async fn push(State(relay): State<Arc<Relay>>, headers: HeaderMap, body: Bytes) 
         Err(e) => return internal("load installation", &e),
     };
     let now = SystemTime::now();
-    if let Err(refusal) = verify(
-        &installation.public_key,
-        "POST",
-        "/v1/push",
-        header_str(&headers, "date").unwrap_or_default(),
-        header_str(&headers, "content-digest").unwrap_or_default(),
-        &body,
-        &auth.signature,
-        now,
-    ) {
+    let nonce = header_str(&headers, "x-opngw-nonce");
+    let checked = if nonce.is_none() && relay.require_nonce {
+        Err(Refusal::Nonce)
+    } else {
+        verify(
+            &installation.public_key,
+            &Signed {
+                method: "POST",
+                path: "/v1/push",
+                date: header_str(&headers, "date").unwrap_or_default(),
+                content_digest: header_str(&headers, "content-digest").unwrap_or_default(),
+                nonce,
+                body: &body,
+                signature: &auth.signature,
+            },
+            now,
+        )
+    }
+    .and_then(|()| match nonce {
+        Some(nonce) if !relay.nonces.first_use(nonce, now) => Err(Refusal::Nonce),
+        _ => Ok(()),
+    });
+    if let Err(refusal) = checked {
         let code = match refusal {
-            crate::signature::Refusal::Date => "stale_date",
-            crate::signature::Refusal::Digest => "bad_digest",
-            crate::signature::Refusal::Signature => "bad_signature",
+            Refusal::Date => "stale_date",
+            Refusal::Digest => "bad_digest",
+            Refusal::Nonce => "bad_nonce",
+            Refusal::Signature => "bad_signature",
         };
         return error(StatusCode::UNAUTHORIZED, code);
     }
@@ -267,7 +333,11 @@ async fn push(State(relay): State<Arc<Relay>>, headers: HeaderMap, body: Bytes) 
     if !relay.topics.contains(&device.topic) {
         return error(StatusCode::GONE, "unknown_device");
     }
-    if let Err(retry) = relay.per_device.take(device.id, Instant::now()) {
+    // A relay token works only for the installation the app registered it for.
+    if device.installation != installation.id {
+        return error(StatusCode::FORBIDDEN, "installation_mismatch");
+    }
+    if let Err(retry) = relay.per_device.take(device.key(), Instant::now()) {
         return too_many(retry);
     }
     if let Err(e) = relay.store.count_push(&installation.id) {
