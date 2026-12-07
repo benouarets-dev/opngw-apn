@@ -524,6 +524,7 @@ async fn gone_devices_and_foreign_tokens_answer_410() {
             environment: opngw_apn::seal::Environment::Production,
             topic: TOPIC.into(),
             installation: cp.installation.clone(),
+            kind: opngw_apn::seal::Kind::Alert,
         })
         .unwrap();
     let (status, _) = call(&h.app, cp.push(&other)).await;
