@@ -1,0 +1,46 @@
+[package]
+name = "opngw-apn"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-only"
+description = "The apn.opngw.com push relay: wakes the opngw apps through APNs for self-hosted installations"
+repository = "https://github.com/benouarets-dev/opngw-apn"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"] }
+base64 = "0.22"
+bytes = "1"
+chacha20poly1305 = "0.10"
+http-body-util = "0.1"
+httpdate = "1"
+hyper = { version = "1", features = ["client", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http2", "tls12", "webpki-tokio"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http2"] }
+ring = "0.17"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "time", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
