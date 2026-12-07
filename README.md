@@ -29,7 +29,7 @@ names, ids of anything on the self-hosted server, or the server's address.
 - **Installations are pseudonymous.** A self-hosted server registers once with an Ed25519 public
   key only (`POST /v1/installations`, no origin, no name, no contact) and signs each
   `POST /v1/push` (`{"relay_token": "…"}`, nothing else; method, path, date and body digest
-  signed, ±5 min skew). The installation id exists for rate limits and blocking abuse, not to
+  signed, ±5 min skew, ±60 s with a nonce, see below). The installation id exists for rate limits and blocking abuse, not to
   identify anyone.
 - **Replay guard.** A control plane adds `X-Opngw-Nonce` (16 random bytes, base64url without
   padding) and signs it as a fifth line; with a nonce, `Date` may be at most 60 s off and a nonce
