@@ -337,7 +337,9 @@ async fn push(State(relay): State<Arc<Relay>>, headers: HeaderMap, body: Bytes) 
     if device.installation != installation.id {
         return error(StatusCode::FORBIDDEN, "installation_mismatch");
     }
-    if let Err(retry) = relay.per_device.take(device.key(), Instant::now()) {
+    if let Err(retry) = relay
+        .per_device
+        .take(relay.sealer.device_key(&device), Instant::now()) {
         return too_many(retry);
     }
     if let Err(e) = relay.store.count_push(&installation.id) {

@@ -53,21 +53,13 @@ pub struct Device {
     pub installation: String,
 }
 
-impl Device {
-    /// A stable key for per-device rate limits: SHA-256 of the APNs token, truncated. Kept in
-    /// memory only.
-    #[must_use]
-    pub fn key(&self) -> [u8; DEVICE_KEY_LEN] {
-        let hash = ring::digest::digest(&ring::digest::SHA256, &self.token);
-        let mut key = [0; DEVICE_KEY_LEN];
-        key.copy_from_slice(&hash.as_ref()[..DEVICE_KEY_LEN]);
-        key
-    }
-}
+
 
 /// Seals and opens relay tokens.
 pub struct Sealer {
     cipher: XChaCha20Poly1305,
+    /// HMAC-SHA256 key for device keys, derived from the seal key with its own label.
+    device_mac: ring::hmac::Key,
     rng: SystemRandom,
 }
 
@@ -81,8 +73,11 @@ impl Sealer {
     /// A sealer with a 32-byte key.
     #[must_use]
     pub fn new(key: &[u8; 32]) -> Self {
+        let derive = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+        let device_secret = ring::hmac::sign(&derive, b"opngw-apn device key v1");
         Self {
             cipher: XChaCha20Poly1305::new(key.into()),
+            device_mac: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, device_secret.as_ref()),
             rng: SystemRandom::new(),
         }
     }
@@ -109,6 +104,17 @@ impl Sealer {
             )
         })?;
         Ok(Self::new(&key))
+    }
+
+    /// A stable key for per-device rate limits: HMAC-SHA256 of the APNs token under a secret
+    /// derived from the seal key, truncated. Without the relay's secret it can neither be linked
+    /// to a token nor guessed; it is kept in memory only.
+    #[must_use]
+    pub fn device_key(&self, device: &Device) -> [u8; DEVICE_KEY_LEN] {
+        let tag = ring::hmac::sign(&self.device_mac, &device.token);
+        let mut key = [0; DEVICE_KEY_LEN];
+        key.copy_from_slice(&tag.as_ref()[..DEVICE_KEY_LEN]);
+        key
     }
 
     /// Random bytes from the system.
@@ -251,7 +257,19 @@ mod tests {
         assert_ne!(a, b, "random nonce per token");
         assert_eq!(sealer.open(&a), Some(device()));
         assert!(!a.contains("abab"), "the APNs token is not visible");
-        assert_eq!(device().key(), device().key(), "rate-limit key is stable");
+        assert_eq!(sealer.device_key(&device()), sealer.device_key(&device()));
+    }
+
+    #[test]
+    fn device_keys_depend_on_the_relay_secret() {
+        let a = Sealer::new(&[1; 32]);
+        let b = Sealer::new(&[2; 32]);
+        assert_ne!(a.device_key(&device()), b.device_key(&device()));
+        let mut other = device();
+        other.token[0] ^= 1;
+        assert_ne!(a.device_key(&device()), a.device_key(&other));
+        let plain = ring::digest::digest(&ring::digest::SHA256, &device().token);
+        assert_ne!(&a.device_key(&device())[..], &plain.as_ref()[..DEVICE_KEY_LEN]);
     }
 
     #[test]

@@ -66,7 +66,9 @@ Rate limits (in memory, per relay process):
 | Installation registrations per client address | 10 | one every 6 min |
 | Device registrations per client address | 30 | one per minute |
 
-Client addresses are used for the limits only and never stored or logged.
+Client addresses are used for the limits only and never stored or logged. Per-device limits key
+on an HMAC-SHA256 of the APNs token under a secret derived from the seal key, so the keys cannot be
+linked to tokens from outside.
 
 ## Running
 
