@@ -1,0 +1,11 @@
+# Never commit keys: APNs .p8, seal keys, environment files, databases
+*.p8
+*.pem
+*.key
+*.seal
+.env
+.env.*
+*.sqlite
+*.sqlite3
+*.db
+/target/
