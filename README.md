@@ -87,7 +87,8 @@ The relay builds the payload itself and sends it with `apns-push-type: liveactiv
 - **update:** `content-state` `{"expires_at", "status": "pending"}`, `stale-date` = `expires_at`.
 - **end:** `content-state` with `approved`, `denied` or `expired`; `dismissal-date` 30 s later.
 
-A deadline more than an hour ahead or a day behind is refused (`400 bad_request`).
+A deadline more than an hour ahead or a day behind is refused (`400 bad_request`); a start needs
+a deadline in the future.
 
 Client addresses are used for the limits only and never stored or logged. Per-device limits key
 on an HMAC-SHA256 of the APNs token under a secret derived from the seal key, so the keys cannot be

@@ -134,7 +134,13 @@ impl LivePush {
         let now = unix(now);
         let ahead = i64::try_from(MAX_AHEAD.as_secs()).unwrap_or(i64::MAX);
         let behind = i64::try_from(MAX_BEHIND.as_secs()).unwrap_or(i64::MAX);
-        if expires_at > now.saturating_add(ahead) || expires_at < now.saturating_sub(behind) {
+        let past = if event == Event::Start {
+            // A start for a request that already expired would show nothing worth answering.
+            expires_at <= now
+        } else {
+            expires_at < now.saturating_sub(behind)
+        };
+        if past || expires_at > now.saturating_add(ahead) {
             return Err(Invalid::BadRequest);
         }
         let status = match (event, status) {
@@ -270,6 +276,28 @@ mod tests {
             LivePush::check(start, start, Event::Start, 1_000_000 + 7_200, None, now),
             Err(Invalid::BadRequest),
             "deadlines are minutes away, not hours"
+        );
+        assert_eq!(
+            LivePush::check(start, start, Event::Start, 1_000_000, None, now),
+            Err(Invalid::BadRequest),
+            "a start needs a deadline in the future"
+        );
+        assert_eq!(
+            check(update, update, Event::End, Some(Status::Expired)),
+            Ok(())
+        );
+        assert_eq!(
+            LivePush::check(
+                update,
+                update,
+                Event::End,
+                1_000_000 - 3_600,
+                Some(Status::Expired),
+                now
+            )
+            .map(|_| ()),
+            Ok(()),
+            "an end may come after the deadline"
         );
     }
 }
