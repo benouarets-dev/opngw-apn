@@ -6,9 +6,8 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-# Every exception needs a reason and is listed in docs/security/advisory-exceptions.md.
+# Every exception needs a reason.
 ignore = [
-  { id = "RUSTSEC-2023-0071", reason = "rsa (via webauthn-rs) is only used to verify RS256 passkey signatures with public keys; Marvin affects private-key operations. No fixed release usable by webauthn-rs 0.6 yet." },
 ]
 
 [licenses]
