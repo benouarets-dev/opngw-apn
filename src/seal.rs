@@ -330,7 +330,7 @@ mod tests {
         plain.extend_from_slice(b"com.opngw.app");
         plain.extend_from_slice(&d.token);
         let nonce = [7u8; NONCE_LEN];
-        let sealed = sealer
+        let ciphertext = sealer
             .cipher
             .encrypt(
                 XNonce::from_slice(&nonce),
@@ -342,7 +342,7 @@ mod tests {
             .unwrap_or_default();
         let mut raw = vec![1];
         raw.extend_from_slice(&nonce);
-        raw.extend_from_slice(&sealed);
+        raw.extend_from_slice(&ciphertext);
         assert_eq!(sealer.open(&URL_SAFE_NO_PAD.encode(raw)), Some(d));
     }
 

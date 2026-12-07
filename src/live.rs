@@ -202,7 +202,7 @@ mod tests {
             at(1_000_000),
         );
         let payload: serde_json::Value =
-            serde_json::from_str(&push.map(|p| p.payload(at(1_000_000))).unwrap_or_default())
+            serde_json::from_str(&push.map_or_default(|p| p.payload(at(1_000_000))))
                 .unwrap_or_default();
         assert_eq!(
             payload,
@@ -230,7 +230,7 @@ mod tests {
                 at(1_000_050),
             );
             let payload: serde_json::Value =
-                serde_json::from_str(&push.map(|p| p.payload(at(1_000_050))).unwrap_or_default())
+                serde_json::from_str(&push.map_or_default(|p| p.payload(at(1_000_050))))
                     .unwrap_or_default();
             assert_eq!(payload["aps"]["event"], "end");
             assert_eq!(payload["aps"]["content-state"]["status"], status.as_str());
